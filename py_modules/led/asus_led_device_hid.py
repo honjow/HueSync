@@ -73,6 +73,9 @@ def config_rgb(boot: bool = False, charging: bool = False) -> bytes:
     )
 
 
+ALLY_X_PID = 0x1B4C
+
+
 class AsusLEDDeviceHID:
     """
     ASUS LED Device Controller via HID
@@ -130,9 +133,6 @@ class AsusLEDDeviceHID:
         if not self.disable_dynamic_lighting or self._dynamic_lighting_disabled:
             return
 
-        # Ally X PID
-        ALLY_X_PID = 0x1B4C
-
         # Only attempt for Ally X devices
         if ALLY_X_PID not in self._pid:
             return
@@ -178,6 +178,11 @@ class AsusLEDDeviceHID:
         except Exception as e:
             logger.warning(f"Failed to disable Ally X dynamic lighting: {e}")
 
+    def invalidate_rgb_state(self) -> None:
+        """Forget the RGB settings cached for this handle without reopening it."""
+        self._last_rgb_config = None
+        self._last_mode = None
+
     def re_disable_dynamic_lighting(self) -> bool:
         """
         Re-disable dynamic lighting (for Xbox Ally after wakeup).
@@ -190,7 +195,7 @@ class AsusLEDDeviceHID:
         Returns:
             bool: True if successful or not needed
         """
-        if not self.disable_dynamic_lighting:
+        if not self.disable_dynamic_lighting or ALLY_X_PID not in self._pid:
             return True
 
         # Reset flag to force re-disable
