@@ -102,7 +102,8 @@ class AllyLEDDevice(SysfsLEDMixin, AsusLEDDevice):
         Check if device supports custom RGB animations.
         检查设备是否支持自定义 RGB 动画。
         """
-        return self._get_or_create_ally_device() is not None
+        with self._device_lock:
+            return self._get_or_create_ally_device() is not None
 
     def set_custom_zone_colors(
         self, 
@@ -127,33 +128,34 @@ class AllyLEDDevice(SysfsLEDMixin, AsusLEDDevice):
         # 合并颜色为 4 区域格式
         all_colors = [(r, g, b) for r, g, b in left_colors + right_colors]
         
-        # Priority 1: Try sysfs interface (faster and more stable)
-        # 优先级 1：尝试 sysfs 接口（更快更稳定）
-        if self._sysfs_led_path and self._set_zone_colors_by_sysfs(all_colors):
-            self._custom_zone_initialized = True
-            return True
-        
-        # Priority 2: Fallback to HID interface for compatibility
-        # 优先级 2：降级到 HID 接口以保持兼容性
-        logger.debug("sysfs not available or failed, using HID interface")
-        device = self._get_or_create_ally_device()
-        if not device:
-            logger.error("Ally HID device not available for custom zone colors")
-            return False
-        
-        # Send init commands only on first call to avoid flicker
-        # 只在首次调用时发送初始化命令以避免闪烁
-        init = not self._custom_zone_initialized
-        result = device.set_custom_zone_colors(all_colors, init=init)
-        if result:
-            self._custom_zone_initialized = True
-        else:
-            # If write failed, device may be invalid - clear cached device
-            # 如果写入失败，设备可能已失效 - 清除缓存的设备
-            logger.warning("Failed to set zone colors via HID, clearing device cache")
-            self._ally_hid_device = None
-            self._custom_zone_initialized = False
-        return result
+        with self._device_lock:
+            # Priority 1: Try sysfs interface (faster and more stable)
+            # 优先级 1：尝试 sysfs 接口（更快更稳定）
+            if self._sysfs_led_path and self._set_zone_colors_by_sysfs(all_colors):
+                self._custom_zone_initialized = True
+                return True
+
+            # Priority 2: Fallback to HID interface for compatibility
+            # 优先级 2：降级到 HID 接口以保持兼容性
+            logger.debug("sysfs not available or failed, using HID interface")
+            device = self._get_or_create_ally_device()
+            if not device:
+                logger.error("Ally HID device not available for custom zone colors")
+                return False
+
+            # Send init commands only on first call to avoid flicker
+            # 只在首次调用时发送初始化命令以避免闪烁
+            init = not self._custom_zone_initialized
+            result = device.set_custom_zone_colors(all_colors, init=init)
+            if result:
+                self._custom_zone_initialized = True
+            else:
+                # If write failed, device may be invalid - clear cached device
+                # 如果写入失败，设备可能已失效 - 清除缓存的设备
+                logger.warning("Failed to set zone colors via HID, clearing device cache")
+                self._ally_hid_device = None
+                self._custom_zone_initialized = False
+            return result
 
 
     def _set_color_by_sysfs(self, color: Color, brightness: Optional[int] = None) -> bool:
@@ -309,25 +311,23 @@ class AllyLEDDevice(SysfsLEDMixin, AsusLEDDevice):
         pass
 
     def resume(self, settings: dict = None) -> None:
-        """
-        Handle resume event (after wakeup).
-        处理恢复事件（唤醒后）。
-        
-        Re-disables dynamic lighting on Xbox Ally X after system wakeup,
-        as Windows driver may have re-enabled it.
-        在系统唤醒后重新禁用 Xbox Ally X 的动态灯光，
-        因为 Windows 驱动可能已重新启用它。
-        """
-        logger.info("Resume event: Re-disabling dynamic lighting for Xbox Ally")
-        
-        # Re-disable dynamic lighting if HID device exists
-        # 如果 HID 设备存在，重新禁用动态灯光
-        if self._ally_hid_device:
-            try:
-                result = self._ally_hid_device.re_disable_dynamic_lighting()
-                if result:
-                    logger.info("Successfully re-disabled dynamic lighting after wakeup")
-                else:
-                    logger.warning("Failed to re-disable dynamic lighting after wakeup")
-            except Exception as e:
-                logger.error(f"Error re-disabling dynamic lighting on resume: {e}", exc_info=True)
+        """Invalidate the MCU state before the frontend reapplies the profile."""
+        with self._device_lock:
+            self._current_real_mode = RGBMode.Disabled
+            self._custom_zone_initialized = False
+
+            hardware = self._hid_device_cache
+            custom = self._ally_hid_device
+            if hardware is not None:
+                hardware.invalidate_rgb_state()
+            if custom is not None and custom is not hardware:
+                custom.invalidate_rgb_state()
+
+            # Both handles address the same dynamic lighting interface.
+            device = hardware if hardware is not None else custom
+            if device is not None:
+                try:
+                    if not device.re_disable_dynamic_lighting():
+                        logger.warning("Failed to re-disable dynamic lighting after wakeup")
+                except Exception:
+                    logger.exception("Error re-disabling dynamic lighting on resume")
